@@ -337,34 +337,68 @@ function freqToMidi(freq) {
   return MIDI_A4 + 12 * Math.log(freq / A4_HZ) / Math.log(2);
 }
 
-function midiToParts(midi) {
+function midiToParts(midi, pref) {
   var n = Math.round(midi);
   var pc = ((n % 12) + 12) % 12;
   var info = PC_INFO[pc];
+  var letter = info.letter;
+  var acc = info.acc;
+  var octave = Math.floor(n / 12) - 1;
+  if (pref === "b" && acc === 1) {
+    letter = LETTERS[LETTERS.indexOf(letter) + 1];
+    acc = -1;
+  }
   return {
     midi: n,
-    letter: info.letter,
-    acc: info.acc,
-    octave: Math.floor(n / 12) - 1
+    letter: letter,
+    acc: acc,
+    octave: octave
   };
 }
 
-function midiToNoteName(midi) {
-  var p = midiToParts(midi);
-  return p.letter + (p.acc ? "#" : "") + p.octave;
+function accidentalChar(acc) {
+  if (acc === 1) return "#";
+  if (acc === -1) return "b";
+  return "";
 }
 
-function pitchClassName(midi) {
-  var p = midiToParts(midi);
-  return p.letter + (p.acc ? "#" : "");
+function midiToNoteName(midi, pref) {
+  var p = midiToParts(midi, pref);
+  return p.letter + accidentalChar(p.acc) + p.octave;
+}
+
+function pitchClassName(midi, pref) {
+  var p = midiToParts(midi, pref);
+  return p.letter + accidentalChar(p.acc);
 }
 
 function isNaturalMidi(midi) {
   return PC_INFO[((Math.round(midi) % 12) + 12) % 12].acc === 0;
 }
 
-function staffStepsFromE4(midi) {
-  var p = midiToParts(midi);
+function chooseSpelling(midi) {
+  if (isNaturalMidi(midi)) return null;
+  return Math.random() < 0.5 ? "b" : "#";
+}
+
+function parseNoteName(raw) {
+  if (raw == null) return null;
+  var m = /^\s*([A-Ga-g])([#b♯♭])?(-?\d+)\s*$/.exec(String(raw));
+  if (!m) return null;
+  var letter = m[1].toUpperCase();
+  var ch = m[2] || "";
+  var acc = (ch === "#" || ch === "♯") ? 1 : (ch === "b" || ch === "♭") ? -1 : 0;
+  var octave = parseInt(m[3], 10);
+  if (!isFinite(octave)) return null;
+  var semis = [0, 2, 4, 5, 7, 9, 11][LETTERS.indexOf(letter)];
+  return {
+    midi: (octave + 1) * 12 + semis + acc,
+    pref: acc === -1 ? "b" : acc === 1 ? "#" : null
+  };
+}
+
+function staffStepsFromE4(midi, pref) {
+  var p = midiToParts(midi, pref);
   var letterIdx = LETTERS.indexOf(p.letter);
   var abs = p.octave * 7 + letterIdx;
   var e4 = 4 * 7 + 2;
@@ -571,6 +605,7 @@ function yinPitch(buf, sampleRate, opts) {
   var correctCount = 0;
   var totalCount = 0;
   var targetMidi = null;
+  var targetAcc = null;
   var running = false;
   var locked = false;
   var matchStart = 0;
@@ -606,37 +641,27 @@ function yinPitch(buf, sampleRate, opts) {
   }
 
   function drawClef(g, gy) {
+    /* Filled G-clef from Bravura (SIL OFL 1.1), U+E050 gClef.
+       Path converted to staff spaces with y flipped for SVG.
+       Origin is the G4 line; the inner curl circles that line. */
     var clef = svgEl("g", {
-      transform: "translate(62 " + gy + ") scale(" + SP + ")",
-      fill: "none",
-      stroke: "#1c1a16",
-      "stroke-width": "0.22",
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round"
-    });
-    /* Original stroke-based G-clef, origin at G4. Unit = one staff space. */
-    clef.appendChild(svgEl("path", {
-      d:
-        "M 0.42 -2.52" +
-        " C 1.18 -2.58 1.42 -1.72 0.86 -1.28" +
-        " C 0.28 -0.84 -0.22 -0.42 -0.22 0.08" +
-        " C -0.22 0.78 0.42 1.18 1.02 0.92" +
-        " C 1.55 0.68 1.62 0.08 1.18 -0.22" +
-        " C 0.68 -0.55 0.12 -0.22 0.18 0.28" +
-        " C 0.22 0.62 0.52 0.82 0.42 1.55" +
-        " L 0.18 2.72" +
-        " C 0.08 3.22 -0.55 3.42 -0.92 3.08" +
-        " C -1.28 2.72 -1.05 2.22 -0.58 2.28" +
-        " C -0.22 2.32 -0.08 2.62 -0.18 2.88"
-    }));
-    clef.appendChild(svgEl("circle", {
-      cx: "0.55",
-      cy: "-2.42",
-      r: "0.16",
+      transform: "translate(46 " + gy + ") scale(" + SP + ")",
       fill: "#1c1a16",
       stroke: "none"
-    }));
+    });
+    clef.appendChild(svgEl("path", { d: "M1.504 -1.66C1.496 -1.708 1.504 -1.712 1.528 -1.736C1.592 -1.796 1.676 -1.88 1.752 -1.964C2.088 -2.332 2.288 -2.808 2.288 -3.26C2.288 -3.608 2.192 -3.952 2.028 -4.192C1.968 -4.28 1.864 -4.392 1.82 -4.392C1.764 -4.392 1.64 -4.288 1.56 -4.2C1.264 -3.872 1.168 -3.372 1.168 -2.956C1.168 -2.724 1.196 -2.464 1.224 -2.3C1.232 -2.252 1.236 -2.244 1.188 -2.204C0.932 -1.992 0.656 -1.748 0.448 -1.492C0.172 -1.148 0 -0.776 0 -0.348C0 0.348 0.476 1.008 1.456 1.008C1.548 1.008 1.652 1 1.732 0.984C1.776 0.976 1.784 0.972 1.792 1.02C1.84 1.288 1.9 1.636 1.9 1.824C1.9 2.416 1.5 2.488 1.264 2.488C1.048 2.488 0.944 2.424 0.944 2.372C0.944 2.344 0.98 2.332 1.072 2.304C1.196 2.268 1.34 2.16 1.34 1.928C1.34 1.708 1.2 1.52 0.956 1.52C0.688 1.52 0.528 1.732 0.528 1.98C0.528 2.24 0.684 2.632 1.288 2.632C1.556 2.632 2.076 2.512 2.076 1.832C2.076 1.604 2.004 1.224 1.96 0.976C1.952 0.928 1.956 0.932 2.012 0.908C2.416 0.748 2.684 0.408 2.684 -0.044C2.684 -0.556 2.308 -1.008 1.72 -1.008C1.616 -1.008 1.616 -1.008 1.604 -1.08ZM1.88 -3.772C2.012 -3.772 2.12 -3.664 2.12 -3.444C2.12 -3.168 1.988 -2.912 1.676 -2.6C1.612 -2.536 1.516 -2.444 1.424 -2.364C1.396 -2.34 1.38 -2.344 1.372 -2.396C1.356 -2.5 1.348 -2.636 1.348 -2.764C1.348 -3.388 1.636 -3.772 1.88 -3.772ZM1.444 -1.048C1.456 -0.972 1.456 -0.976 1.384 -0.952C1.032 -0.832 0.804 -0.516 0.804 -0.176C0.804 0.184 0.992 0.44 1.264 0.532C1.296 0.544 1.344 0.556 1.372 0.556C1.404 0.556 1.42 0.536 1.42 0.512C1.42 0.484 1.388 0.472 1.36 0.46C1.192 0.388 1.072 0.216 1.072 0.032C1.072 -0.196 1.228 -0.368 1.472 -0.436C1.536 -0.452 1.544 -0.448 1.552 -0.404L1.752 0.788C1.76 0.832 1.756 0.832 1.696 0.844C1.632 0.856 1.552 0.864 1.472 0.864C0.772 0.864 0.32 0.476 0.32 -0.08C0.32 -0.316 0.36 -0.632 0.692 -1.008C0.932 -1.276 1.116 -1.424 1.304 -1.576C1.344 -1.608 1.352 -1.604 1.36 -1.56ZM1.72 -0.412C1.712 -0.46 1.716 -0.472 1.764 -0.468C2.088 -0.44 2.356 -0.168 2.356 0.184C2.356 0.436 2.204 0.64 1.98 0.752C1.932 0.776 1.924 0.776 1.916 0.728Z" }));
     g.appendChild(clef);
+  }
+
+  function drawFlat(g, cx, cy) {
+    /* Bravura accidentalFlat U+E260 (SIL OFL 1.1). Origin at left, y at the note center. Unit = staff space. */
+    var flat = svgEl("g", {
+      transform: "translate(" + cx + " " + cy + ") scale(" + SP + ")",
+      fill: "#1c1a16",
+      stroke: "none"
+    });
+    flat.appendChild(svgEl("path", { d: "M0.048 0.68C0.06 0.696 0.072 0.7 0.084 0.7C0.096 0.7 0.108 0.692 0.108 0.692C0.228 0.624 0.324 0.516 0.424 0.448C0.78 0.2 0.904 -0.044 0.904 -0.228C0.904 -0.456 0.728 -0.6 0.544 -0.612C0.516 -0.612 0.488 -0.608 0.46 -0.6C0.416 -0.588 0.368 -0.572 0.324 -0.544C0.3 -0.524 0.256 -0.488 0.236 -0.488C0.228 -0.488 0.224 -0.488 0.216 -0.492C0.188 -0.504 0.172 -0.532 0.172 -0.56C0.176 -0.648 0.2 -1.608 0.2 -1.688C0.2 -1.732 0.164 -1.756 0.124 -1.756C0.068 -1.756 0.004 -1.716 0 -1.644C0 -1.644 0.016 0.64 0.048 0.68ZM0.188 0.324C0.188 0.324 0.176 0.084 0.176 -0.076C0.176 -0.14 0.18 -0.188 0.184 -0.204C0.2 -0.252 0.304 -0.34 0.36 -0.372C0.396 -0.392 0.432 -0.4 0.464 -0.4C0.504 -0.4 0.54 -0.384 0.564 -0.356C0.604 -0.312 0.628 -0.244 0.628 -0.168C0.628 -0.096 0.608 -0.012 0.56 0.072C0.508 0.168 0.392 0.296 0.272 0.372C0.256 0.38 0.244 0.384 0.232 0.384C0.196 0.384 0.188 0.344 0.188 0.324Z" }));
+    g.appendChild(flat);
   }
 
   function drawSharp(g, cx, cy) {
@@ -664,11 +689,11 @@ function yinPitch(buf, sampleRate, opts) {
     g.appendChild(gSharp);
   }
 
-  function renderStaff(midi) {
+  function renderStaff(midi, pref) {
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     svg.setAttribute("viewBox", "0 0 " + VB_W + " " + VB_H);
     var title = svgEl("title", { id: "staffTitle" });
-    title.textContent = midi == null ? "Treble staff" : "Note " + midiToNoteName(midi);
+    title.textContent = midi == null ? "Treble staff" : "Note " + midiToNoteName(midi, pref);
     svg.appendChild(title);
 
     var g = svgEl("g", { "aria-hidden": "true" });
@@ -688,8 +713,8 @@ function yinPitch(buf, sampleRate, opts) {
 
     function fitView(extraMin, extraMax) {
       var g4y = yFromSteps(2);
-      var yMin = Math.min(STAFF_TOP, g4y - 2.7 * SP);
-      var yMax = Math.max(STAFF_TOP + 4 * SP, g4y + 3.65 * SP);
+      var yMin = Math.min(STAFF_TOP, g4y - 4.55 * SP);
+      var yMax = Math.max(STAFF_TOP + 4 * SP, g4y + 2.80 * SP);
       if (extraMin != null) yMin = Math.min(yMin, extraMin);
       if (extraMax != null) yMax = Math.max(yMax, extraMax);
       yMin -= 22;
@@ -699,8 +724,8 @@ function yinPitch(buf, sampleRate, opts) {
     fitView(null, null);
 
     if (midi != null) {
-      var parts = midiToParts(midi);
-      steps = staffStepsFromE4(midi);
+      var parts = midiToParts(midi, pref);
+      steps = staffStepsFromE4(midi, pref);
       ny = yFromSteps(steps);
       nx = NOTE_X;
       ledgers = ledgerSteps(steps);
@@ -713,7 +738,8 @@ function yinPitch(buf, sampleRate, opts) {
           "stroke-linecap": "square"
         }));
       }
-      if (parts.acc) drawSharp(g, nx - 38, ny);
+      if (parts.acc === 1) drawSharp(g, nx - 38, ny);
+      else if (parts.acc === -1) drawFlat(g, nx - 38, ny);
 
       headRx = 8.6;
       headRy = 6.4;
@@ -739,7 +765,10 @@ function yinPitch(buf, sampleRate, opts) {
         extraMin = Math.min(extraMin, yFromSteps(ledgers[i]) - 4);
         extraMax = Math.max(extraMax, yFromSteps(ledgers[i]) + 4);
       }
-      if (parts.acc) extraMin = Math.min(extraMin, ny - SP * 1.45);
+      if (parts.acc) {
+        extraMin = Math.min(extraMin, ny - SP * 1.85);
+        extraMax = Math.max(extraMax, ny + SP * 0.8);
+      }
       fitView(extraMin, extraMax);
     }
     svg.appendChild(g);
@@ -749,7 +778,7 @@ function yinPitch(buf, sampleRate, opts) {
   function updateHint() {
     if (showHintEl.checked && targetMidi != null) {
       hintEl.hidden = false;
-      hintEl.textContent = midiToNoteName(targetMidi) + "  ·  " + fingeringText(targetMidi);
+      hintEl.textContent = midiToNoteName(targetMidi, targetAcc) + "  ·  " + fingeringText(targetMidi);
     } else {
       hintEl.hidden = true;
       hintEl.textContent = "";
@@ -782,6 +811,7 @@ function yinPitch(buf, sampleRate, opts) {
   function pickNote(keepCurrent) {
     if (!keepCurrent) {
       targetMidi = randomMidi(naturalsOnlyEl.checked, targetMidi);
+      targetAcc = chooseSpelling(targetMidi);
     }
     locked = false;
     matchStart = 0;
@@ -789,7 +819,7 @@ function yinPitch(buf, sampleRate, opts) {
     questionStart = performance.now();
     staffWrap.classList.remove("correct");
     timeBar.style.width = timeoutSec() > 0 ? "100%" : "0%";
-    renderStaff(targetMidi);
+    renderStaff(targetMidi, targetAcc);
     if (!running) setVerdict("Ready", "idle");
     else setVerdict("Not yet", "no");
     heardEl.innerHTML = "Heard: —";
@@ -882,7 +912,11 @@ function yinPitch(buf, sampleRate, opts) {
       return;
     }
     var detectedMidi = freqToMidi(result.freq);
-    var name = midiToNoteName(detectedMidi);
+    var heardPref = null;
+    if (targetMidi != null && ((Math.round(detectedMidi) - targetMidi) % 12 + 12) % 12 === 0) {
+      heardPref = targetAcc;
+    }
+    var name = midiToNoteName(detectedMidi, heardPref);
     var hz = Math.round(result.freq) + " Hz";
     var extra = "";
     if (targetMidi != null) {
@@ -1089,22 +1123,21 @@ function yinPitch(buf, sampleRate, opts) {
   if (params.get("naturals") === "0") naturalsOnlyEl.checked = false;
   if (params.get("hint") === "1") showHintEl.checked = true;
   var preset = parseInt(params.get("midi"), 10);
-  if (params.get("note")) {
-    var raw = params.get("note").toUpperCase();
-    var m, found = null;
-    for (m = MIDI_MIN; m <= MIDI_MAX; m++) {
-      if (midiToNoteName(m) === raw || pitchClassName(m) + midiToParts(m).octave === raw) {
-        found = m;
-        break;
-      }
-    }
-    if (found != null) preset = found;
+  var parsed = params.get("note") ? parseNoteName(params.get("note")) : null;
+  var accParam = params.get("acc");
+  if (parsed && parsed.midi >= MIDI_MIN && parsed.midi <= MIDI_MAX) {
+    preset = parsed.midi;
   }
   if (isFinite(preset) && preset >= MIDI_MIN && preset <= MIDI_MAX) {
     targetMidi = preset;
+    if (accParam === "b" || accParam === "flat") targetAcc = "b";
+    else if (accParam === "#" || accParam === "sharp") targetAcc = "#";
+    else if (parsed && parsed.midi === preset) targetAcc = parsed.pref;
+    else targetAcc = isNaturalMidi(targetMidi) ? null : "#";
     pickNote(true);
   } else {
     targetMidi = 69; /* open A, a clear first frame for screenshots and first glance */
+    targetAcc = null;
     pickNote(true);
   }
 })();
