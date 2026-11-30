@@ -236,6 +236,16 @@
       background: var(--card);
       color: var(--ink);
     }
+    .settings select {
+      min-height: 40px;
+      font: inherit;
+      font-weight: 650;
+      border: 1.5px solid var(--line);
+      border-radius: 10px;
+      background: var(--card);
+      color: var(--ink);
+      padding: 0 10px;
+    }
     .settings label.sens {
       flex: 1 1 100%;
       display: grid;
@@ -294,9 +304,15 @@
     <div class="settings">
       <label><input type="checkbox" id="naturalsOnly" checked> Naturals only</label>
       <label><input type="checkbox" id="showHint"> Show hint</label>
-      <label>Timeout <input type="number" id="timeoutSec" min="0" max="60" step="1" value="10" inputmode="numeric"> s</label>
+      <label>Timeout <input type="number" id="timeoutSec" min="0" max="60" step="1" value="60" inputmode="numeric"> s</label>
       <label class="sens">Mic sensitivity <input type="range" id="micSens" min="0" max="100" step="1" value="75"> <span class="sens-val" id="micSensVal">75</span></label>
-      <p class="note">Play the written note. Octave does not have to match. Timeout 0 turns auto-skip off. If the mic misses you, raise Mic sensitivity until the level crosses the mark.</p>
+      <label>Jump size <select id="jumpSize">
+        <option value="2">Close</option>
+        <option value="4" selected>Medium</option>
+        <option value="8">Wide</option>
+        <option value="0">Uniform</option>
+      </select></label>
+      <p class="note">Play the written note and hold it steady for a moment. Octave does not have to match. Timeout 0 turns auto-skip off. If the mic misses you, raise Mic sensitivity until the level crosses the mark.</p>
     </div>
   </div>
 
@@ -306,7 +322,7 @@ var A4_HZ = 440;
 var MIDI_A4 = 69;
 var MIDI_MIN = 55;  /* G3, open G */
 var MIDI_MAX = 86;  /* D6, Scott's chosen top note (was E7) */
-var CENTS_TOL = 50;
+var CENTS_TOL = 35;
 var LETTERS = "CDEFGAB";
 var PC_INFO = [
   { letter: "C", acc: 0 },
@@ -452,7 +468,17 @@ function isPitchMatch(detectedFreq, targetMidi, centsTol) {
   return cents != null && Math.abs(cents) <= centsTol + 1e-6;
 }
 
-function randomMidi(naturalsOnly, avoid) {
+function noteDistance(fromMidi, toMidi, naturalsOnly) {
+  if (naturalsOnly) return Math.abs(staffStepsFromE4(toMidi) - staffStepsFromE4(fromMidi));
+  return Math.abs(toMidi - fromMidi);
+}
+
+function gaussianWeight(d, sigma) {
+  if (sigma == null || !isFinite(sigma) || sigma <= 0) return 1;
+  return Math.exp(-(d * d) / (2 * sigma * sigma));
+}
+
+function randomMidi(naturalsOnly, avoid, sigma) {
   var candidates = [];
   var m;
   for (m = MIDI_MIN; m <= MIDI_MAX; m++) {
@@ -465,14 +491,41 @@ function randomMidi(naturalsOnly, avoid) {
       if (!naturalsOnly || isNaturalMidi(m)) candidates.push(m);
     }
   }
-  return candidates[Math.floor(Math.random() * candidates.length)];
+  var useGaussian = avoid != null && sigma != null && isFinite(sigma) && sigma > 0;
+  if (!useGaussian) {
+    return candidates[Math.floor(Math.random() * candidates.length)];
+  }
+  var total = 0;
+  var weights = [];
+  var i, w;
+  for (i = 0; i < candidates.length; i++) {
+    w = gaussianWeight(noteDistance(avoid, candidates[i], naturalsOnly), sigma);
+    weights.push(w);
+    total += w;
+  }
+  var r = Math.random() * total;
+  var acc = 0;
+  for (i = 0; i < candidates.length; i++) {
+    acc += weights[i];
+    if (r < acc) return candidates[i];
+  }
+  return candidates[candidates.length - 1];
 }
 
 var MIC_SENS_DEFAULT = 75;
 var YIN_FMIN = 150;
 var YIN_FMAX = 3000;
-var YIN_THRESHOLD = 0.18;
+var YIN_THRESHOLD = 0.15;
 var FFT_SIZE = 4096;
+var MATCH_MIN_CLARITY = 0.85;
+var HOLD_MS = 250;
+var LOCKOUT_MS = 400;
+var JUMP_CENTS = 200;
+var ATTACK_RATIO = 1.8;
+var JUMP_SIGMA_DEFAULT = 4;
+var JUMP_SIGMA_CLOSE = 2;
+var JUMP_SIGMA_WIDE = 8;
+var TIMEOUT_SEC_DEFAULT = 60;
 
 function micSettings(sens) {
   var s = (sens == null ? MIC_SENS_DEFAULT : sens) / 100;
@@ -482,10 +535,115 @@ function micSettings(sens) {
   var gateLo = 0.0004;
   return {
     gain: Math.pow(20, s),
-    rmsGate: gateHi * Math.pow(gateLo / gateHi, s),
-    minClarity: 0.70 - 0.28 * s,
-    yinThreshold: 0.15 + 0.05 * s
+    rmsGate: gateHi * Math.pow(gateLo / gateHi, s)
   };
+}
+
+function freqCentsDiff(a, b) {
+  if (!(a > 0) || !(b > 0)) return null;
+  return 1200 * Math.log(a / b) / Math.log(2);
+}
+
+function isWildJump(prevFreq, freq, jumpCents) {
+  if (jumpCents == null) jumpCents = JUMP_CENTS;
+  var cents = freqCentsDiff(prevFreq, freq);
+  return cents != null && Math.abs(cents) > jumpCents;
+}
+
+function createMatchState(now) {
+  return {
+    matchStart: 0,
+    matchFrames: 0,
+    lastFreq: null,
+    lastRms: 0,
+    seenBelowGate: true,
+    needOnset: false,
+    noteShownAt: now || 0
+  };
+}
+
+function beginNote(state, now) {
+  state.matchStart = 0;
+  state.matchFrames = 0;
+  state.lastFreq = null;
+  state.noteShownAt = now;
+  return state;
+}
+
+function processMatchFrame(state, frame) {
+  var now = frame.now;
+  var rms = frame.rms;
+  var gate = frame.rmsGate;
+  var below = !(rms >= gate);
+
+  if (below) {
+    state.seenBelowGate = true;
+    state.matchStart = 0;
+    state.matchFrames = 0;
+    state.lastFreq = null;
+    state.lastRms = rms;
+    return { scored: false, reason: "below-gate" };
+  }
+
+  if (state.needOnset) {
+    var fromSilence = state.seenBelowGate;
+    var attack = state.lastRms > 0 && rms >= state.lastRms * ATTACK_RATIO;
+    if (fromSilence || attack) {
+      state.needOnset = false;
+      state.seenBelowGate = false;
+      state.lastFreq = null;
+      state.matchStart = 0;
+      state.matchFrames = 0;
+    } else {
+      state.lastRms = rms;
+      return { scored: false, reason: "need-onset" };
+    }
+  }
+
+  if (now - state.noteShownAt < LOCKOUT_MS) {
+    state.lastRms = rms;
+    if (frame.freq && frame.clarity >= MATCH_MIN_CLARITY) state.lastFreq = frame.freq;
+    state.matchStart = 0;
+    state.matchFrames = 0;
+    return { scored: false, reason: "lockout" };
+  }
+
+  var confident = !!(frame.freq && frame.clarity >= MATCH_MIN_CLARITY);
+
+  if (confident && state.lastFreq && isWildJump(state.lastFreq, frame.freq)) {
+    state.matchStart = 0;
+    state.matchFrames = 0;
+    state.lastRms = rms;
+    return { scored: false, reason: "jump" };
+  }
+
+  if (confident && isPitchMatch(frame.freq, frame.targetMidi, CENTS_TOL)) {
+    state.matchFrames += 1;
+    if (!state.matchStart) state.matchStart = now;
+    state.lastFreq = frame.freq;
+    state.lastRms = rms;
+    if (now - state.matchStart >= HOLD_MS && state.matchFrames >= 2) {
+      state.needOnset = true;
+      state.seenBelowGate = false;
+      state.matchStart = 0;
+      state.matchFrames = 0;
+      return { scored: true, reason: "match" };
+    }
+    return { scored: false, reason: "holding" };
+  }
+
+  if (confident) {
+    state.matchStart = 0;
+    state.matchFrames = 0;
+    state.lastFreq = frame.freq;
+    state.lastRms = rms;
+    return { scored: false, reason: "wrong-note" };
+  }
+
+  state.matchStart = 0;
+  state.matchFrames = 0;
+  state.lastRms = rms;
+  return { scored: false, reason: "unconfident" };
 }
 
 function bufferRms(buf) {
@@ -578,10 +736,9 @@ function yinPitch(buf, sampleRate, opts) {
 (function () {
   "use strict";
 
-  var HOLD_MS = 80;
-  var HOLD_FRAMES = 3;
   var ADVANCE_MS = 700;
   var SENS_KEY = "mandolinNoteDrill.micSensitivity";
+  var JUMP_KEY = "mandolinNoteDrill.jumpSigma";
 
   var svg = document.getElementById("staff");
   var staffWrap = document.getElementById("staffWrap");
@@ -601,6 +758,7 @@ function yinPitch(buf, sampleRate, opts) {
   var timeoutSecEl = document.getElementById("timeoutSec");
   var micSensEl = document.getElementById("micSens");
   var micSensVal = document.getElementById("micSensVal");
+  var jumpSizeEl = document.getElementById("jumpSize");
 
   var correctCount = 0;
   var totalCount = 0;
@@ -608,8 +766,7 @@ function yinPitch(buf, sampleRate, opts) {
   var targetAcc = null;
   var running = false;
   var locked = false;
-  var matchStart = 0;
-  var matchFrames = 0;
+  var matchState = createMatchState(0);
   var questionStart = 0;
   var advanceTimer = 0;
   var rafId = 0;
@@ -810,12 +967,11 @@ function yinPitch(buf, sampleRate, opts) {
 
   function pickNote(keepCurrent) {
     if (!keepCurrent) {
-      targetMidi = randomMidi(naturalsOnlyEl.checked, targetMidi);
+      targetMidi = randomMidi(naturalsOnlyEl.checked, targetMidi, currentJumpSigma());
       targetAcc = chooseSpelling(targetMidi);
     }
     locked = false;
-    matchStart = 0;
-    matchFrames = 0;
+    beginNote(matchState, performance.now());
     questionStart = performance.now();
     staffWrap.classList.remove("correct");
     timeBar.style.width = timeoutSec() > 0 ? "100%" : "0%";
@@ -827,7 +983,7 @@ function yinPitch(buf, sampleRate, opts) {
 
   function timeoutSec() {
     var n = parseInt(timeoutSecEl.value, 10);
-    if (!isFinite(n) || n < 0) n = 10;
+    if (!isFinite(n) || n < 0) n = TIMEOUT_SEC_DEFAULT;
     return n;
   }
 
@@ -890,6 +1046,42 @@ function yinPitch(buf, sampleRate, opts) {
     try { localStorage.setItem(SENS_KEY, String(v)); } catch (e) {}
   }
 
+  function parseJumpSigma(raw) {
+    if (raw == null || raw === "") return JUMP_SIGMA_DEFAULT;
+    var s = String(raw).toLowerCase();
+    if (s === "uniform" || s === "all" || s === "unif") return 0;
+    if (s === "close") return JUMP_SIGMA_CLOSE;
+    if (s === "medium" || s === "med") return JUMP_SIGMA_DEFAULT;
+    if (s === "wide") return JUMP_SIGMA_WIDE;
+    var v = parseFloat(raw);
+    if (!isFinite(v) || v <= 0) return 0;
+    return v;
+  }
+
+  function loadJumpSigma() {
+    try {
+      return parseJumpSigma(localStorage.getItem(JUMP_KEY));
+    } catch (e) {}
+    return JUMP_SIGMA_DEFAULT;
+  }
+
+  function saveJumpSigma(v) {
+    try { localStorage.setItem(JUMP_KEY, String(v)); } catch (e) {}
+  }
+
+  function currentJumpSigma() {
+    return parseJumpSigma(jumpSizeEl.value);
+  }
+
+  function applyJumpSize() {
+    var v = loadJumpSigma();
+    if (v <= 0) v = 0;
+    else if (v <= 3) v = JUMP_SIGMA_CLOSE;
+    else if (v <= 6) v = JUMP_SIGMA_DEFAULT;
+    else v = JUMP_SIGMA_WIDE;
+    jumpSizeEl.value = String(v);
+  }
+
   function applyMicSettings() {
     var v = parseInt(micSensEl.value, 10);
     if (!isFinite(v)) v = MIC_SENS_DEFAULT;
@@ -938,7 +1130,7 @@ function yinPitch(buf, sampleRate, opts) {
     analyser.getFloatTimeDomainData(timeBuf);
     var result = yinPitch(timeBuf, audioCtx.sampleRate, {
       rmsGate: mic.rmsGate,
-      yinThreshold: mic.yinThreshold,
+      yinThreshold: YIN_THRESHOLD,
       fMin: YIN_FMIN,
       fMax: YIN_FMAX
     });
@@ -959,16 +1151,16 @@ function yinPitch(buf, sampleRate, opts) {
 
     if (!locked) setHeard(result);
 
-    if (!locked && result.freq && isPitchMatch(result.freq, targetMidi) && result.clarity >= mic.minClarity) {
-      matchFrames += 1;
-      if (!matchStart) matchStart = now;
-      if (matchFrames >= HOLD_FRAMES || now - matchStart >= HOLD_MS) onCorrect();
-      else setVerdict("Not yet", "no");
-    } else if (!locked) {
-      matchStart = 0;
-      matchFrames = 0;
-      setVerdict("Not yet", "no");
-    }
+    var decision = processMatchFrame(matchState, {
+      freq: result.freq,
+      rms: result.rms,
+      clarity: result.clarity,
+      now: now,
+      rmsGate: mic.rmsGate,
+      targetMidi: targetMidi
+    });
+    if (!locked && decision.scored) onCorrect();
+    else if (!locked) setVerdict("Not yet", "no");
 
     rafId = requestAnimationFrame(listenLoop);
   }
@@ -1048,8 +1240,8 @@ function yinPitch(buf, sampleRate, opts) {
     if (targetMidi == null) pickNote(false);
     else {
       locked = false;
-      matchStart = 0;
-      matchFrames = 0;
+      matchState.matchStart = 0;
+      matchState.matchFrames = 0;
       questionStart = performance.now();
       staffWrap.classList.remove("correct");
       setVerdict("Not yet", "no");
@@ -1074,8 +1266,8 @@ function yinPitch(buf, sampleRate, opts) {
   function stop() {
     running = false;
     locked = false;
-    matchStart = 0;
-    matchFrames = 0;
+    matchState.matchStart = 0;
+    matchState.matchFrames = 0;
     clearTimeout(advanceTimer);
     stopAudio();
     btnStart.disabled = false;
@@ -1087,6 +1279,9 @@ function yinPitch(buf, sampleRate, opts) {
   micSensEl.addEventListener("input", function () {
     applyMicSettings();
     saveSens(parseInt(micSensEl.value, 10));
+  });
+  jumpSizeEl.addEventListener("change", function () {
+    saveJumpSigma(currentJumpSigma());
   });
 
   btnStart.addEventListener("click", function () { start(); });
@@ -1116,6 +1311,7 @@ function yinPitch(buf, sampleRate, opts) {
 
   micSensEl.value = String(loadSens());
   applyMicSettings();
+  applyJumpSize();
 
   var params = new URLSearchParams(location.search);
   var warn0 = fileContextWarning();
