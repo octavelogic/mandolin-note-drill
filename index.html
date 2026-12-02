@@ -322,7 +322,7 @@ var A4_HZ = 440;
 var MIDI_A4 = 69;
 var MIDI_MIN = 55;  /* G3, open G */
 var MIDI_MAX = 86;  /* D6, Scott's chosen top note (was E7) */
-var CENTS_TOL = 35;
+var CENTS_TOL = 50;
 var LETTERS = "CDEFGAB";
 var PC_INFO = [
   { letter: "C", acc: 0 },
@@ -462,10 +462,23 @@ function pitchClassCents(detectedFreq, targetMidi) {
   return diff * 100;
 }
 
+function displayedMidi(freq) {
+  if (!(freq > 0)) return null;
+  return Math.round(freqToMidi(freq));
+}
+
+function samePitchClass(aMidi, bMidi) {
+  return ((((Math.round(aMidi) - Math.round(bMidi)) % 12) + 12) % 12) === 0;
+}
+
+/* Match the on-screen note: rounded MIDI, same pitch class, octave ignored.
+   CENTS_TOL is half a semitone, so +50 cents shows the next note and does not match. */
 function isPitchMatch(detectedFreq, targetMidi, centsTol) {
   if (centsTol == null) centsTol = CENTS_TOL;
   var cents = pitchClassCents(detectedFreq, targetMidi);
-  return cents != null && Math.abs(cents) <= centsTol + 1e-6;
+  if (cents == null || Math.abs(cents) > centsTol + 1e-6) return false;
+  var shown = displayedMidi(detectedFreq);
+  return shown != null && samePitchClass(shown, targetMidi);
 }
 
 function noteDistance(fromMidi, toMidi, naturalsOnly) {
@@ -573,15 +586,16 @@ var YIN_FMIN = 150;
 var YIN_FMAX = 3000;
 var YIN_THRESHOLD = 0.15;
 var FFT_SIZE = 4096;
-var MATCH_MIN_CLARITY = 0.85;
-var HOLD_MS = 250;
+var MATCH_MIN_CLARITY = 0.75;
+var HOLD_MS = 120;
 var HOLD_MS_HIGH = 120;
-var HOLD_HIGH_MIDI = 81;  /* A5 and above use the shorter hold */
+var HOLD_HIGH_MIDI = 81;  /* leftover; all notes now use HOLD_MS */
 var HOLD_WINDOW_MS = 500;
 var HOLD_CREDIT_MAX = 50;  /* cap credited gap so a hitch does not count as sustain */
-var LOCKOUT_MS = 400;
+var LOCKOUT_MS = 0;
 var JUMP_CENTS = 200;
-var ATTACK_RATIO = 1.8;
+var ATTACK_RATIO = 1.25;
+var WRONG_GRACE_MS = 64;
 var JUMP_SIGMA_DEFAULT = 4;
 var JUMP_SIGMA_CLOSE = 2;
 var JUMP_SIGMA_WIDE = 8;
@@ -611,12 +625,31 @@ function isWildJump(prevFreq, freq, jumpCents) {
 }
 
 function holdMsFor(midi) {
-  return midi >= HOLD_HIGH_MIDI ? HOLD_MS_HIGH : HOLD_MS;
+  return HOLD_MS;
 }
 
 function resetHold(state) {
   state.holdHits = [];
-  state.lastTick = 0;
+  state.lastTick = null;
+  state.wrongSince = 0;
+}
+
+function decayHold(state, now) {
+  creditedHoldMs(state, now);
+  var dt = state.lastTick != null ? now - state.lastTick : 16;
+  if (dt < 0) dt = 0;
+  if (dt > HOLD_CREDIT_MAX) dt = HOLD_CREDIT_MAX;
+  var remain = dt;
+  while (remain > 0 && state.holdHits && state.holdHits.length) {
+    var h = state.holdHits[0];
+    if (h.dur <= remain) {
+      remain -= h.dur;
+      state.holdHits.shift();
+    } else {
+      h.dur -= remain;
+      remain = 0;
+    }
+  }
 }
 
 function creditedHoldMs(state, now) {
@@ -637,7 +670,7 @@ function creditedHoldMs(state, now) {
 
 function addHoldHit(state, now) {
   var dur = 0;
-  if (state.lastTick > 0) {
+  if (state.lastTick != null) {
     var dt = now - state.lastTick;
     if (dt > 0 && dt <= HOLD_CREDIT_MAX) dur = dt;
   }
@@ -649,11 +682,13 @@ function addHoldHit(state, now) {
 function createMatchState(now) {
   return {
     holdHits: [],
-    lastTick: 0,
+    lastTick: null,
     lastFreq: null,
     lastRms: 0,
     seenBelowGate: true,
     needOnset: false,
+    lastScoredMidi: null,
+    wrongSince: 0,
     noteShownAt: now || 0
   };
 }
@@ -682,7 +717,10 @@ function processMatchFrame(state, frame) {
   if (state.needOnset) {
     var fromSilence = state.seenBelowGate;
     var attack = state.lastRms > 0 && rms >= state.lastRms * ATTACK_RATIO;
-    if (fromSilence || attack) {
+    var newPitch = !!(frame.freq && frame.clarity >= MATCH_MIN_CLARITY &&
+      isPitchMatch(frame.freq, frame.targetMidi, CENTS_TOL) &&
+      (state.lastScoredMidi == null || !isPitchMatch(frame.freq, state.lastScoredMidi, CENTS_TOL)));
+    if (fromSilence || attack || newPitch) {
       state.needOnset = false;
       state.seenBelowGate = false;
       state.lastFreq = null;
@@ -703,14 +741,17 @@ function processMatchFrame(state, frame) {
   }
 
   var confident = !!(frame.freq && frame.clarity >= MATCH_MIN_CLARITY);
+  var matched = confident && isPitchMatch(frame.freq, frame.targetMidi, CENTS_TOL);
 
-  if (confident && state.lastFreq && isWildJump(state.lastFreq, frame.freq)) {
+  /* Octave/harmonic of the target is a match, not a jump. */
+  if (confident && !matched && state.lastFreq && isWildJump(state.lastFreq, frame.freq)) {
     state.lastRms = rms;
     state.lastTick = now;
     return { scored: false, reason: "jump" };
   }
 
-  if (confident && isPitchMatch(frame.freq, frame.targetMidi, CENTS_TOL)) {
+  if (matched) {
+    state.wrongSince = 0;
     var held = addHoldHit(state, now);
     state.lastFreq = frame.freq;
     state.lastRms = rms;
@@ -718,6 +759,7 @@ function processMatchFrame(state, frame) {
     if (held >= holdMsFor(frame.targetMidi) && state.holdHits.length >= 2) {
       state.needOnset = true;
       state.seenBelowGate = false;
+      state.lastScoredMidi = frame.targetMidi;
       resetHold(state);
       return { scored: true, reason: "match" };
     }
@@ -725,11 +767,19 @@ function processMatchFrame(state, frame) {
   }
 
   if (confident) {
-    resetHold(state);
+    if (!state.wrongSince) state.wrongSince = now;
+    if (now - state.wrongSince >= WRONG_GRACE_MS) {
+      resetHold(state);
+      state.lastFreq = frame.freq;
+      state.lastRms = rms;
+      state.lastTick = now;
+      return { scored: false, reason: "wrong-note" };
+    }
+    decayHold(state, now);
     state.lastFreq = frame.freq;
     state.lastRms = rms;
     state.lastTick = now;
-    return { scored: false, reason: "wrong-note" };
+    return { scored: false, reason: "wrong-grace" };
   }
 
   state.lastRms = rms;
